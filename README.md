@@ -10,7 +10,7 @@ Default c2ln1 policy (one-shot mode):
 
 - partition: `p1shr`
 - CPU per runner: `4`
-- memory per runner: `8G`
+- memory per runner: `16G`
 - Slurm wall-time limit: `00:30:00` (allows shorter backfill windows, instead of unlimited time)
 - maximum concurrent runners: `1` (serial Slurm allocations)
 - runner mode: ephemeral JIT
@@ -23,10 +23,10 @@ on a Slurm compute node and consumes one job only.
 For frequent short CI jobs, set `POOL_MODE='true'` in the organization
 controller configuration, install `scripts/pool-worker.sh`, and set
 `POOL_SCRIPT` to its absolute path. Keep `MAX_RUNNERS=1`, `PARTITION=p1shr`,
-`CPUS=4`, and `MEMORY=8G`. `POOL_IDLE_HOURS='72'` is a rolling idle lease:
+`CPUS=4`, and `MEMORY=16G`. `POOL_IDLE_HOURS='72'` is a rolling idle lease:
 after each GitHub CI job completes the full 72-hour inactivity window starts
 again. When 72 hours pass without another CI job, the worker exits naturally
-and releases the reserved 4C8G allocation. With no CI pending, the controller
+and releases the reserved 4C16G allocation. With no CI pending, the controller
 does **not** allocate a replacement. The next CI automatically submits a new
 allocation, which may wait in the Slurm queue. Only enable persistent idle
 allocations where this is permitted by the HPC center's rules.

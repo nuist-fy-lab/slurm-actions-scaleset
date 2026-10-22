@@ -58,7 +58,7 @@ func parseConfig() (config, error) {
 	flag.IntVar(&cfg.MaxRunners, "max-runners", 4, "maximum concurrent runners")
 	flag.StringVar(&cfg.Partition, "partition", "p1shr", "Slurm partition")
 	flag.IntVar(&cfg.CPUs, "cpus", 4, "CPUs per runner")
-	flag.StringVar(&cfg.Memory, "memory", "8G", "memory per runner")
+	flag.StringVar(&cfg.Memory, "memory", "16G", "memory per runner")
 	flag.StringVar(&cfg.TimeLimit, "time-limit", "00:30:00", "Slurm job time limit (enables backfill for short CI jobs)")
 	flag.StringVar(&cfg.RunnerArchive, "runner-archive", "", "path to the verified GitHub Actions runner archive")
 	flag.StringVar(&cfg.RunnerScript, "runner-script", "", "compute-node runner bootstrap script")
@@ -127,8 +127,8 @@ func (c config) validate() error {
 		return errors.New("pool requires max-runners=1")
 	case c.PoolMode && c.Partition != "p1shr":
 		return errors.New("pool requires authorized p1shr partition")
-	case c.PoolMode && (c.CPUs != 4 || c.Memory != "8G"):
-		return errors.New("pool requires 4 CPUs and 8G memory")
+	case c.PoolMode && (c.CPUs != 4 || (c.Memory != "8G" && c.Memory != "16G")):
+		return errors.New("pool requires 4 CPUs and 8G or 16G memory")
 	case c.PoolMode && c.PoolTimeLimit == "":
 		return errors.New("pool requires a walltime")
 	case c.PoolMode && (c.PoolIdleHours < 1 || c.PoolIdleHours > 168):

@@ -29,7 +29,7 @@ func TestPoolReusesOneSlurmAllocationForMultipleRunners(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cfg := config{StateDir: filepath.Join(tmp, "state"), ScaleSetName: "c2ln1-org-c2ln1", Partition: "p1shr", CPUs: 4, Memory: "8G", PoolIdleHours: 72, PoolTimeLimit: "UNLIMITED", PoolScript: "/bin/false", RunnerScript: "/bin/true", RunnerArchive: "/tmp/archive"}
+	cfg := config{StateDir: filepath.Join(tmp, "state"), ScaleSetName: "c2ln1-org-c2ln1", Partition: "p1shr", CPUs: 4, Memory: "16G", PoolIdleHours: 72, PoolTimeLimit: "UNLIMITED", PoolScript: "/bin/false", RunnerScript: "/bin/true", RunnerArchive: "/tmp/archive"}
 	p := &poolSlurm{cfg: cfg, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	ctx := context.Background()
 	if active, err := p.Active(ctx); err != nil || len(active) != 0 {
@@ -101,10 +101,19 @@ func TestPoolReusesOneSlurmAllocationForMultipleRunners(t *testing.T) {
 }
 
 func TestPoolEnforcesAuthorizedCapacity(t *testing.T) {
-	cfg := config{RegistrationURL: "https://github.com/test", ScaleSetName: "pool", MaxRunners: 1, Partition: "p1shr", CPUs: 4, Memory: "8G", TimeLimit: "00:30:00", RunnerScript: "runner", PoolScript: "pool", PoolIdleHours: 72, PoolTimeLimit: "UNLIMITED", RunnerArchive: "runner.tar.gz", PoolMode: true}
+	cfg := config{RegistrationURL: "https://github.com/test", ScaleSetName: "pool", MaxRunners: 1, Partition: "p1shr", CPUs: 4, Memory: "16G", TimeLimit: "00:30:00", RunnerScript: "runner", PoolScript: "pool", PoolIdleHours: 72, PoolTimeLimit: "UNLIMITED", RunnerArchive: "runner.tar.gz", PoolMode: true}
 	if err := cfg.validate(); err != nil {
 		t.Fatal(err)
 	}
+	cfg.Memory = "8G"
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("transitional 8G allocation should remain supported: %v", err)
+	}
+	cfg.Memory = "32G"
+	if err := cfg.validate(); err == nil {
+		t.Fatal("pool accepted an unauthorized memory allocation")
+	}
+	cfg.Memory = "16G"
 	cfg.Partition = "debug"
 	if err := cfg.validate(); err == nil {
 		t.Fatal("unauthorized partition was accepted")

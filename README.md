@@ -1,93 +1,84 @@
 # slurm-actions-scaleset
 
+**English** | [简体中文](README.zh-CN.md)
+
 Thin Slurm adapter for the official GitHub Actions Runner Scale Set client.
 
-GitHub owns queueing, long polling, acknowledgements, JIT runner configuration,
-and scale-set capacity. This project only translates desired runner capacity
-into ephemeral Slurm jobs.
+## Overview
 
-Default c2ln1 policy (one-shot mode):
+`slurm-actions-scaleset` bridges GitHub Actions Runner Scale Sets with an HPC Slurm cluster. GitHub owns workflow queueing, long polling, job acknowledgements, and just-in-time (JIT) runner registration; this controller translates desired runner capacity into ephemeral Slurm compute jobs.
 
-- partition: `p1shr`
-- CPU per runner: `4`
-- memory per runner: `16G`
-- Slurm wall-time limit: `00:30:00` (allows shorter backfill windows, instead of unlimited time)
-- maximum concurrent runners: `1` (serial Slurm allocations)
-- runner mode: ephemeral JIT
+The controller runs as a lightweight user-space daemon on a Slurm login node, while every CI job executes inside an isolated environment on a Slurm compute node.
 
-The controller is intended to run on the c2ln1 login node. Each runner executes
-on a Slurm compute node and consumes one job only.
+```text
+GitHub Actions Scale Set API
+             │
+             │ Long Polling & JIT Runner Config
+             ▼
+Login-Node Controller (slurm-actions-scaleset)
+             │
+             ├── One-Shot Mode ──► sbatch per CI job (ephemeral Slurm job)
+             └── Pool Mode     ──► Rolling-lease Slurm allocation (.req queue)
+                                         │
+                                         ▼
+                           Compute-Node Ephemeral JIT Runner
+```
 
-## Persistent Slurm allocation (opt-in)
+## Execution Modes
 
-For frequent short CI jobs, set `POOL_MODE='true'` in the organization
-controller configuration, install `scripts/pool-worker.sh`, and set
-`POOL_SCRIPT` to its absolute path. Keep `MAX_RUNNERS=1`, `PARTITION=p1shr`,
-`CPUS=4`, and `MEMORY=16G`. `POOL_IDLE_HOURS='72'` is a rolling idle lease:
-after each GitHub CI job completes the full 72-hour inactivity window starts
-again. When 72 hours pass without another CI job, the worker exits naturally
-and releases the reserved 4C16G allocation. With no CI pending, the controller
-does **not** allocate a replacement. The next CI automatically submits a new
-allocation, which may wait in the Slurm queue. Only enable persistent idle
-allocations where this is permitted by the HPC center's rules.
+### 1. One-Shot Mode (Default)
 
-The login-node controller submits at most one Slurm pool job on demand.
-When admitted, the compute-node pool processes `.req` markers from a private
-directory in shared storage and starts a fresh one-job GitHub JIT runner for
-each request. After the runner and its cleanup exit, the shared allocation
-remains alive for the next request. `POOL_TIME_LIMIT='UNLIMITED'` (the default)
-separates Slurm's hard walltime from the rolling idle lease, if the partition
-and account policy permit unlimited allocation duration. Set a finite hard
-walltime only if required by the HPC administrators; hitting that hard limit
-still ends the allocation even with recent CI activity. Worker admission
-reserves at least 35 minutes before a finite hard deadline for the 30-minute
-CI job plus cleanup. A Slurm allocation is never guaranteed against node
-failure, administrator intervention, or preemption.
+Submits a fresh Slurm job for each incoming GitHub Actions job and releases the allocation immediately upon job completion:
 
-Stop the controller before changing modes. Do not enable the pool while an
-old one-shot CI Slurm allocation remains active: drain or explicitly handle
-that allocation first to avoid running both kinds of jobs. Keep the old
-binary and configuration for immediate rollback. Disabling pool mode does
-not cancel an already-running pool allocation; explicitly drain and cancel
-the pool job using the recorded Slurm ID if rolling back.
+- **Default Profile**: `PARTITION=p1shr`, `CPUS=4`, `MEMORY=16G`, `WALLTIME=00:30:00`, `MAX_RUNNERS=1`
+- **Short Backfill Friendly**: Bounded 30-minute wall-time allows Slurm to schedule runners into short backfill windows.
+- **Clean Lifecycle**: Each runner processes exactly one GitHub workflow job and exits naturally with Slurm `COMPLETED` status.
 
-The pool worker runs only under Slurm (`SLURM_JOB_ID` must be set). It does
-not run CI test/build steps on c2ln1. The pool request directory is mode
-0700; per-job GitHub JIT credentials remain in the existing mode-0600 files.
+### 2. Persistent Pool Mode (Opt-In)
 
-Repository CI runs on GitHub-hosted Ubuntu workers only for pushes to branches
-in the organization-owned repository. Write collaborators must be organization
-members. Pull requests, including external forks, do not trigger CI. The
-c2ln1 cluster is only a deployment target for this repository, not a CI runner.
+For frequent short CI jobs, enable `POOL_MODE='true'` with `scripts/pool-worker.sh` to avoid repeated Slurm queue wait times:
 
-Runtime values are separated from scripts:
+- **On-Demand Allocation**: When a CI job arrives, the controller submits at most one Slurm pool allocation (`MAX_RUNNERS=1`, `4 CPUs`, `16 GiB`).
+- **Fresh Per-Job JIT Runner**: The compute-node pool worker watches a mode-`0700` request directory and spawns a brand-new single-job GitHub JIT runner for each `.req` marker, cleaning up temporary state after every job while keeping the underlying Slurm slot warm.
+- **Rolling Idle Lease (`POOL_IDLE_HOURS=72`)**: Each completed CI job resets the inactivity timer. If no new CI job arrives within the lease window (or when approaching a finite `POOL_TIME_LIMIT` deadline with a 35-minute safety margin), the worker exits cleanly and releases the Slurm resources without allocating a replacement until the next CI trigger.
 
-- `controller.conf` owns repository/scale-set/Slurm capacity settings.
-- `runtime.conf` owns local proxy, Git egress, toolchain, and cache paths.
+> **Mode Switching Note**: Always stop the controller and drain or cancel any active one-shot/pool Slurm job before toggling `POOL_MODE`.
 
-The compute runner writes Git and GOST credentials only to owner-readable,
-per-job temporary configuration files. Credentials are not passed in process
-arguments.
+## Configuration & Network Isolation
 
-Runner `NO_PROXY` is intentionally separate from the login-node environment.
-The c2ln1 compute nodes cannot directly reach the fyzure egress endpoints, so
-Runner jobs keep only loopback addresses in `NO_PROXY`; pkg/git/gh/docker/ghcr
-remain behind the local GOST chain.
+Runtime settings are separated from operational scripts (see templates in [`config/`](config/)):
 
-JavaScript actions receive a local HTTP CONNECT proxy provided by GOST, which
-forwards through the existing `proxy set direct` SOCKS5 tunnel on each compute
-node. Production currently pins GOST v3.3.0 (linux/amd64).
+| File | Responsibility |
+| :--- | :--- |
+| `config/controller.conf` | Organization/repository URL, Scale Set name, Slurm partition, CPU/memory limits, and pool mode settings |
+| `config/runtime.conf` | Compute-node proxy endpoints, Git/package egress routes, shared immutable toolcache, and per-job scratch paths |
 
-Runtime hardening:
+### Compute-Node Egress & Bridge
 
-- the controller runs as a user systemd service with `KillMode=process`, so a
-  controller restart does not kill already-submitted Slurm jobs;
-- a one-minute watchdog checks controller heartbeat and enforces the hard
-  one-runner Slurm cap;
-- after a GitHub job completes, the ephemeral runner exits naturally so Slurm
-  records `COMPLETED`; explicit idle scale-down still uses cancellation;
-- CI never writes to the shared production `$HOME` on compute nodes;
-- compute runners share the immutable toolchain under a shared file lock, while
-  each job gets its own Git global config, Mamba root, and Conda package cache;
-- the HTTP CONNECT-to-SOCKS bridge binds only to loopback and uses an ephemeral
-  local port per runner.
+Compute nodes without direct external internet access route runner traffic through a node-local loopback HTTP CONNECT-to-SOCKS5 bridge (GOST `v3.3.0`, bound to `127.0.0.1:<ephemeral-port>`) and configurable Tailscale/SOCKS transport. Only loopback addresses remain in `NO_PROXY` on compute nodes.
+
+## Security & Runtime Hardening
+
+- **Ephemeral Per-Job Isolation**: CI jobs never write to the shared `$HOME` directory on compute nodes. Each job receives its own temporary Git global config, Mamba root, and Conda package cache, while sharing the immutable toolchain under a shared file lock.
+- **Protected Credentials**: GitHub JIT runner tokens, Git credentials, and proxy secrets are written exclusively to mode-`0600` per-job temporary files and never passed via command-line arguments (`argv`).
+- **Process Resilience & Watchdog**:
+  - The login-node controller runs as a user `systemd` service with `KillMode=process`, ensuring controller restarts do not terminate running Slurm jobs.
+  - A 1-minute `systemd` watchdog (`scripts/watchdog.sh`) monitors controller heartbeats and enforces the single-runner Slurm concurrency cap.
+- **CI Policy**: This repository's own CI runs on GitHub-hosted Ubuntu runners only on pushes to organization branches; external pull requests do not trigger self-hosted execution.
+
+## Repository Layout
+
+```text
+main.go / scaler.go / slurm.go / pool.go / heartbeat.go   Scale-set controller & Slurm adapter
+cmd/                                                      Auxiliary bridge utilities
+config/
+  controller.conf.example                                 Scale-set & Slurm capacity template
+  runtime.conf.example                                    Compute-node runtime & proxy template
+scripts/
+  start-controller.sh                                     Controller launcher
+  compute-runner.sh                                       One-shot Slurm job runner script
+  pool-worker.sh                                          Rolling-lease Slurm pool worker
+  watchdog.sh                                             Heartbeat & capacity watchdog
+  update-shared-toolcache.sh                              Immutable toolchain updater
+systemd/                                                  User-level systemd service & timer units
+```

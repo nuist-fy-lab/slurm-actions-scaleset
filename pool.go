@@ -13,66 +13,84 @@ import (
 	"sync"
 )
 
-// poolSlurm reserves one compute node allocation and dispatches ephemeral
-// GitHub runners sequentially inside it. No CI steps run on the login node.
+// poolSlurm keeps one reusable compute allocation per concurrent runner.
+// Slot one retains the original job name and request directory.
 type poolSlurm struct {
 	cfg    config
 	logger *slog.Logger
 	mu     sync.Mutex
 }
 
-func (p *poolSlurm) dir() string { return filepath.Join(p.cfg.StateDir, "pool") }
+func (p *poolSlurm) slotCount() int { return max(1, p.cfg.MaxRunners) }
 
-func (p *poolSlurm) jobName() string {
-	return "ghpool-" + strings.TrimSuffix(slurmJobPrefix(p.cfg.ScaleSetName), "-")
+func (p *poolSlurm) dir(slot int) string {
+	return filepath.Join(p.cfg.StateDir, "pool"+poolSlotSuffix(slot))
 }
 
-func (p *poolSlurm) find(ctx context.Context) (int, error) {
+func (p *poolSlurm) jobName(slot int) string {
+	return "ghpool-" + strings.TrimSuffix(slurmJobPrefix(p.cfg.ScaleSetName), "-") + poolSlotSuffix(slot)
+}
+
+func poolSlotSuffix(slot int) string {
+	if slot == 0 {
+		return ""
+	}
+	return "-slot-" + strconv.Itoa(slot+1)
+}
+
+func (p *poolSlurm) allocations(ctx context.Context) ([]int, error) {
 	out, err := exec.CommandContext(ctx, "squeue", "-h", "-u", currentUser(), "-o", "%A|%j").Output()
 	if err != nil {
-		return 0, fmt.Errorf("list Slurm pool allocations: %w", err)
+		return nil, fmt.Errorf("list Slurm pool allocations: %w", err)
 	}
-	id := 0
-	legacy := false
+	ids := make([]int, p.slotCount())
+	slots := make(map[string]int, len(ids))
+	for slot := range ids {
+		slots[p.jobName(slot)] = slot
+	}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		fields := strings.SplitN(line, "|", 2)
 		if len(fields) != 2 {
 			continue
 		}
 		if strings.HasPrefix(fields[1], slurmJobPrefix(p.cfg.ScaleSetName)) {
-			legacy = true
+			return nil, errors.New("legacy one-shot Slurm runner still allocated; drain before enabling the pool")
 		}
-		if fields[1] != p.jobName() {
+		slot, found := slots[fields[1]]
+		if !found {
 			continue
 		}
-		found, err := strconv.Atoi(fields[0])
-		if err != nil {
-			return 0, fmt.Errorf("invalid Slurm allocation ID: %w", err)
+		id, err := strconv.Atoi(fields[0])
+		if err != nil || id <= 0 {
+			return nil, fmt.Errorf("invalid Slurm allocation ID %q", fields[0])
 		}
-		if id != 0 {
-			return 0, errors.New("multiple pool allocations found; refusing to allocate more")
+		if ids[slot] != 0 {
+			return nil, fmt.Errorf("multiple allocations for Slurm pool %s", fields[1])
 		}
-		id = found
+		ids[slot] = id
 	}
-	if legacy {
-		return 0, errors.New("legacy one-shot Slurm runner still allocated; drain before enabling the pool")
-	}
-	return id, nil
+	return ids, nil
 }
 
 func (p *poolSlurm) Ensure(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, err := p.ensureLocked(ctx)
-	return err
+	ids, err := p.allocations(ctx)
+	if err != nil {
+		return err
+	}
+	for slot, id := range ids {
+		if id == 0 {
+			if _, err := p.startSlot(ctx, slot); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
-func (p *poolSlurm) ensureLocked(ctx context.Context) (int, error) {
-	id, err := p.find(ctx)
-	if err != nil || id != 0 {
-		return id, err
-	}
-	if err := os.MkdirAll(filepath.Join(p.dir(), "requests"), 0o700); err != nil {
+func (p *poolSlurm) startSlot(ctx context.Context, slot int) (int, error) {
+	if err := os.MkdirAll(filepath.Join(p.dir(slot), "requests"), 0o700); err != nil {
 		return 0, err
 	}
 	logDir := filepath.Join(p.cfg.StateDir, "slurm")
@@ -80,14 +98,14 @@ func (p *poolSlurm) ensureLocked(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	args := []string{
-		"--parsable", "--job-name=" + p.jobName(),
+		"--parsable", "--job-name=" + p.jobName(slot),
 		"--partition=" + p.cfg.Partition, "--nodes=1", "--ntasks=1",
 		fmt.Sprintf("--cpus-per-task=%d", p.cfg.CPUs),
 		"--mem=" + p.cfg.Memory, "--time=" + p.cfg.PoolTimeLimit,
 		"--output=" + filepath.Join(logDir, "%j.out"),
 		"--error=" + filepath.Join(logDir, "%j.err"),
 		"--export=NONE", p.cfg.PoolScript,
-		"--pool-dir", p.dir(), "--runner-script", p.cfg.RunnerScript,
+		"--pool-dir", p.dir(slot), "--runner-script", p.cfg.RunnerScript,
 		"--idle-seconds", strconv.Itoa(p.cfg.PoolIdleHours * 3600),
 		"--runner-archive", p.cfg.RunnerArchive, "--state-dir", p.cfg.StateDir,
 	}
@@ -99,7 +117,7 @@ func (p *poolSlurm) ensureLocked(ctx context.Context) (int, error) {
 	if before, _, ok := strings.Cut(value, ";"); ok {
 		value = before
 	}
-	id, err = strconv.Atoi(value)
+	id, err := strconv.Atoi(value)
 	if err != nil {
 		return 0, fmt.Errorf("parse pool allocation ID: %w", err)
 	}
@@ -113,14 +131,40 @@ func (p *poolSlurm) Submit(ctx context.Context, name, jitFile string) (int, erro
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	id, err := p.ensureLocked(ctx)
-	if err != nil {
-		return 0, err
-	}
 	if filepath.Clean(jitFile) != filepath.Join(p.cfg.StateDir, "jit", name+".jit") {
 		return 0, errors.New("runner JIT configuration has an unexpected path")
 	}
-	request := filepath.Join(p.dir(), "requests", name+".req")
+	ids, err := p.allocations(ctx)
+	if err != nil {
+		return 0, err
+	}
+	slot := -1
+	for candidate, id := range ids {
+		active, err := p.slotRequests(candidate, id)
+		if err != nil {
+			return 0, err
+		}
+		if len(active) > 0 {
+			continue
+		}
+		if slot < 0 || id != 0 {
+			slot = candidate
+		}
+		if id != 0 {
+			break
+		}
+	}
+	if slot < 0 {
+		return 0, errors.New("all Slurm pool slots are occupied")
+	}
+	id := ids[slot]
+	if id == 0 {
+		id, err = p.startSlot(ctx, slot)
+		if err != nil {
+			return 0, err
+		}
+	}
+	request := filepath.Join(p.dir(slot), "requests", name+".req")
 	f, err := os.OpenFile(request, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return 0, fmt.Errorf("queue runner in pool: %w", err)
@@ -136,11 +180,34 @@ func (p *poolSlurm) Submit(ctx context.Context, name, jitFile string) (int, erro
 func (p *poolSlurm) Active(ctx context.Context) (map[string]slurmJob, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	id, err := p.find(ctx)
+	ids, err := p.allocations(ctx)
 	if err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(filepath.Join(p.dir(), "requests"))
+	total := make(map[string]slurmJob)
+	for slot, id := range ids {
+		active, err := p.slotRequests(slot, id)
+		if err != nil {
+			return nil, err
+		}
+		// A queued request can survive an allocation expiring before it sees
+		// the marker. Idle, empty slots are never replenished automatically.
+		if id == 0 && len(active) > 0 {
+			id, err = p.startSlot(ctx, slot)
+			if err != nil {
+				return nil, err
+			}
+		}
+		for name := range active {
+			total[name] = slurmJob{ID: id, RunnerName: name}
+		}
+	}
+	return total, nil
+}
+
+func (p *poolSlurm) slotRequests(slot, id int) (map[string]slurmJob, error) {
+	directory := filepath.Join(p.dir(slot), "requests")
+	entries, err := os.ReadDir(directory)
 	if os.IsNotExist(err) {
 		return map[string]slurmJob{}, nil
 	}
@@ -158,23 +225,19 @@ func (p *poolSlurm) Active(ctx context.Context) (map[string]slurmJob, error) {
 		case strings.HasSuffix(name, ".req"):
 			suffix = ".req"
 		case strings.HasSuffix(name, ".running"):
+			if id == 0 {
+				// A JIT runner interrupted by Slurm cannot be resumed.
+				if err := os.Remove(filepath.Join(directory, name)); err != nil && !os.IsNotExist(err) {
+					return nil, err
+				}
+				continue
+			}
 			suffix = ".running"
 		default:
 			continue
 		}
 		name = strings.TrimSuffix(name, suffix)
 		if strings.HasPrefix(name, "c2ln1-") {
-			active[name] = slurmJob{ID: id, RunnerName: name}
-		}
-	}
-	// Recover a queued request if an allocation exited unexpectedly. In the
-	// ordinary idle case (no work), do not allocate a replacement.
-	if id == 0 && len(active) > 0 {
-		id, err = p.ensureLocked(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for name := range active {
 			active[name] = slurmJob{ID: id, RunnerName: name}
 		}
 	}

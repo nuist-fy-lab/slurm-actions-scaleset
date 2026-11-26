@@ -38,9 +38,9 @@ Submits a fresh Slurm job for each incoming GitHub Actions job and releases the 
 
 For frequent short CI jobs, enable `POOL_MODE='true'` with `scripts/pool-worker.sh` to avoid repeated Slurm queue wait times:
 
-- **On-Demand Allocation**: When a CI job arrives, the controller submits at most one Slurm pool allocation (`MAX_RUNNERS=1`, `4 CPUs`, `16 GiB`).
+- **On-Demand Allocation**: `MAX_RUNNERS` caps the number of concurrent CI jobs. Each occupied slot uses a separate Slurm allocation with 4 CPUs and 16 GiB by default. The controller reuses idle slots before submitting more.
 - **Fresh Per-Job JIT Runner**: The compute-node pool worker watches a mode-`0700` request directory and spawns a brand-new single-job GitHub JIT runner for each `.req` marker, cleaning up temporary state after every job while keeping the underlying Slurm slot warm.
-- **Rolling Idle Lease (`POOL_IDLE_HOURS=72`)**: Each completed CI job resets the inactivity timer. If no new CI job arrives within the lease window (or when approaching a finite `POOL_TIME_LIMIT` deadline with a 35-minute safety margin), the worker exits cleanly and releases the Slurm resources without allocating a replacement until the next CI trigger.
+- **Rolling Idle Lease (`POOL_IDLE_HOURS=72`)**: Each completed CI job renews its slot's lease. Each worker releases its own allocation after the idle interval or when approaching a finite `POOL_TIME_LIMIT` deadline with a 35-minute margin.
 
 > **Mode Switching Note**: Always stop the controller and drain or cancel any active one-shot/pool Slurm job before toggling `POOL_MODE`.
 

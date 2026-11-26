@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs only within the single Slurm allocation, never on the login node.
+# Runs in one reusable Slurm slot, on a compute node.
 set -euo pipefail
 
 pool_dir=''

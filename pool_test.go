@@ -53,7 +53,7 @@ func TestPoolReusesOneSlurmAllocationForMultipleRunners(t *testing.T) {
 		if err != nil || len(active) != 1 || active[name].ID != 123 {
 			t.Fatalf("unexpected active runner: %v, %v", active, err)
 		}
-		request := filepath.Join(p.dir(), "requests", name+".req")
+		request := filepath.Join(p.dir(0), "requests", name+".req")
 		running := strings.TrimSuffix(request, ".req") + ".running"
 		if err := os.Rename(request, running); err != nil {
 			t.Fatal(err)
@@ -119,8 +119,84 @@ func TestPoolEnforcesAuthorizedCapacity(t *testing.T) {
 		t.Fatal("unauthorized partition was accepted")
 	}
 	cfg.Partition = "p1shr"
-	cfg.MaxRunners = 2
-	if err := cfg.validate(); err == nil {
-		t.Fatal("pool must reject concurrent workers")
+	cfg.MaxRunners = 3
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("pool should allow three independent slots: %v", err)
+	}
+}
+
+func TestPoolDispatchesAcrossIndependentAllocations(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	slurm := filepath.Join(tmp, "slurm")
+	t.Setenv("SQUEUE_STATE", slurm)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	for name, script := range map[string]string{
+		"squeue": "#!/bin/sh\ncat \"$SQUEUE_STATE\"\n",
+		"sbatch": `#!/bin/sh
+id=$(($(wc -l < "$SQUEUE_STATE") + 101))
+for arg in "$@"; do
+  case "$arg" in --job-name=*) job=${arg#*=} ;; esac
+done
+printf '%s|%s\n' "$id" "$job" >> "$SQUEUE_STATE"
+printf '%s\n' "$id"`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setSlurm := func(jobs string) {
+		t.Helper()
+		if err := os.WriteFile(slurm, []byte(jobs), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setSlurm("100|ghpool-ghss-c2ln1-org\n")
+	cfg := config{MaxRunners: 3, StateDir: filepath.Join(tmp, "state"), ScaleSetName: "c2ln1-org",
+		Partition: "p1shr", CPUs: 4, Memory: "16G", PoolIdleHours: 72, PoolTimeLimit: "UNLIMITED"}
+	p := &poolSlurm{cfg: cfg, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	ctx := context.Background()
+	submit := func(runner string) (int, error) {
+		return p.Submit(ctx, runner, filepath.Join(cfg.StateDir, "jit", runner+".jit"))
+	}
+	// The original slot is already running, so it needs its existing inbox.
+	if err := os.MkdirAll(filepath.Join(p.dir(0), "requests"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, runner := range []struct {
+		name string
+		id   int
+	}{
+		{"c2ln1-00000001", 100},
+		{"c2ln1-00000002", 102},
+		{"c2ln1-00000003", 103},
+	} {
+		if id, err := submit(runner.name); id != runner.id || err != nil {
+			t.Fatalf("runner %s went to %d, want %d: %v", runner.name, id, runner.id, err)
+		}
+	}
+	if _, err := submit("c2ln1-00000004"); err == nil {
+		t.Fatal("a fourth runner exceeded the configured pool capacity")
+	}
+	if active, err := p.Active(ctx); len(active) != 3 || err != nil {
+		t.Fatalf("active slots after controller recovery: %v (%v)", active, err)
+	}
+	request := filepath.Join(p.dir(1), "requests", "c2ln1-00000002.req")
+	if err := os.Remove(request); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := submit("c2ln1-00000004"); id != 102 || err != nil {
+		t.Fatalf("idle slot was not reused: %d (%v)", id, err)
+	}
+	request = filepath.Join(p.dir(1), "requests", "c2ln1-00000004.req")
+	if err := os.Remove(request); err != nil {
+		t.Fatal(err)
+	}
+	setSlurm("100|ghpool-ghss-c2ln1-org\n103|ghpool-ghss-c2ln1-org-slot-3\n")
+	if active, err := p.Active(ctx); len(active) != 2 || err != nil {
+		t.Fatalf("expired idle slot should stay released: %v (%v)", active, err)
 	}
 }

@@ -43,9 +43,15 @@ test -r "$runtime_config"
 : "${GIT_EGRESS_TLS_SECURE:?GIT_EGRESS_TLS_SECURE is required}"
 : "${EGRESS_TOKEN_FILE:?EGRESS_TOKEN_FILE is required}"
 : "${RUNNER_NO_PROXY:?RUNNER_NO_PROXY is required}"
+: "${RUNNER_PROXY_LOGIN:=c2ln1.hpcoder.com}"
+: "${RUNNER_SOCKS_HOST:=rs.fyzure.fyi}"
+: "${RUNNER_SOCKS_PORT:=14150}"
+: "${RUNNER_PROXY_CREDENTIALS:=$home/.config/proxy/credentials.sh}"
 
 test -x "$GOST_BIN"
 test -r "$EGRESS_TOKEN_FILE"
+test -O "$RUNNER_PROXY_CREDENTIALS"
+test "$(stat -c %a "$RUNNER_PROXY_CREDENTIALS")" = 600
 
 toolchain="$TOOLCHAIN_BIN"
 run_dir="${RUNNER_WORK_ROOT%/}/github-scale-set-${SLURM_JOB_ID}-${runner_name}"
@@ -54,6 +60,7 @@ toolchain_lock="$TOOLCHAIN_LOCK_FILE"
 job_git_config="$run_dir/gitconfig"
 gost_config="$run_dir/gost.json"
 bridge_pid=''
+tunnel_pid=''
 
 cleanup() {
   mkdir -p "$log_dir"
@@ -64,7 +71,10 @@ cleanup() {
     kill "$bridge_pid" >/dev/null 2>&1 || true
     wait "$bridge_pid" 2>/dev/null || true
   fi
-  proxy unset >/dev/null 2>&1 || true
+  if [[ -n "$tunnel_pid" ]]; then
+    kill "$tunnel_pid" >/dev/null 2>&1 || true
+    wait "$tunnel_pid" 2>/dev/null || true
+  fi
   rm -rf "$run_dir"
 }
 trap cleanup EXIT INT TERM
@@ -116,18 +126,57 @@ export MAMBA_ROOT_PREFIX="$run_dir/mamba-root"
 export CONDA_PKGS_DIRS="$run_dir/conda-pkgs"
 
 # Runners in different Slurm allocations may share a compute node. Let the
-# kernel choose two distinct addresses for this job's loopback listeners.
+# kernel choose distinct addresses for this job's proxies and SSH tunnel.
 ports=$("$toolchain/python" - "$LOCAL_HTTP_PROXY_HOST" <<'PY'
 import socket
 import sys
 
-with socket.socket() as http, socket.socket() as git:
+with socket.socket() as http, socket.socket() as git, socket.socket() as upstream:
     http.bind((sys.argv[1], 0))
     git.bind((sys.argv[1], 0))
-    print(http.getsockname()[1], git.getsockname()[1])
+    upstream.bind((sys.argv[1], 0))
+    print(http.getsockname()[1], git.getsockname()[1], upstream.getsockname()[1])
 PY
 )
-read -r LOCAL_HTTP_PROXY_PORT LOCAL_GIT_PROXY_PORT <<<"$ports"
+read -r LOCAL_HTTP_PROXY_PORT LOCAL_GIT_PROXY_PORT upstream_port <<<"$ports"
+
+await_listeners() {
+  "$toolchain/python" - "$@" <<'PY'
+import os
+from pathlib import Path
+import sys
+import time
+
+label, pid = sys.argv[1], int(sys.argv[2])
+ports = {int(value) for value in sys.argv[3:]}
+proc = Path("/proc") / str(pid)
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    try:
+        sockets = set()
+        for fd in (proc / "fd").iterdir():
+            try:
+                target = os.readlink(fd)
+            except FileNotFoundError:
+                continue
+            if target.startswith("socket:["):
+                sockets.add(target[8:-1])
+        with (proc / "net/tcp").open() as table:
+            next(table)
+            listening = {
+                int(row[1].split(":")[1], 16)
+                for row in map(str.split, table)
+                if row[3] == "0A" and row[9] in sockets
+            }
+    except (FileNotFoundError, ProcessLookupError):
+        raise SystemExit(f"the runner's {label} process exited before binding")
+    if ports <= listening:
+        break
+    time.sleep(.05)
+else:
+    raise SystemExit(f"the runner's {label} process did not bind its loopback ports")
+PY
+}
 
 # Git talks only to a loopback proxy. The protected git.rs credential lives in
 # GOST's temporary per-job config and never enters Git argv/env/config.
@@ -140,44 +189,47 @@ if command -v git-lfs >/dev/null 2>&1; then
   git lfs install --skip-repo >/dev/null
 fi
 
-. "$home/.bash_proxy"
-proxy set >/dev/null
-upstream_proxy="$https_proxy"
+# Use the same route as the interactive proxy, with a separate SSH process
+# for this job so its teardown cannot close another runner's SOCKS path.
+ssh -nNT -oBatchMode=yes -oConnectTimeout=5 -oExitOnForwardFailure=yes \
+  -oControlMaster=no -oControlPath=none -oCompression=no \
+  -oServerAliveInterval=60 -oServerAliveCountMax=3 -c aes128-gcm@openssh.com \
+  -L "$LOCAL_HTTP_PROXY_HOST:$upstream_port:$RUNNER_SOCKS_HOST:$RUNNER_SOCKS_PORT" \
+  "$USER@$RUNNER_PROXY_LOGIN" >"$log_dir/ssh-proxy.log" 2>&1 &
+tunnel_pid=$!
+await_listeners SSH "$tunnel_pid" "$upstream_port"
 
 # The authenticated SOCKS URL must not leak into child argv/environment.
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY ftp_proxy FTP_PROXY
 
-# Convert the authenticated SOCKS endpoint produced by `proxy set` into a
-# loopback HTTP CONNECT proxy for Node-based Actions. The upstream credential
-# is streamed over a private file descriptor into the config generator and
-# written only to an owner-readable per-job config, never to process argv/env.
+# Convert the authenticated SOCKS endpoint into a loopback HTTP CONNECT
+# proxy. The credential moves through a private file descriptor.
 GOST_CONFIG="$gost_config" \
 LOCAL_HTTP_PROXY_HOST="$LOCAL_HTTP_PROXY_HOST" \
 LOCAL_HTTP_PROXY_PORT="$LOCAL_HTTP_PROXY_PORT" \
 LOCAL_GIT_PROXY_PORT="$LOCAL_GIT_PROXY_PORT" \
+UPSTREAM_PROXY_PORT="$upstream_port" \
 GIT_EGRESS_HOST="$GIT_EGRESS_HOST" \
 GIT_EGRESS_PORT="$GIT_EGRESS_PORT" \
 GIT_EGRESS_USERNAME="$GIT_EGRESS_USERNAME" \
 GIT_EGRESS_TLS_SECURE="$GIT_EGRESS_TLS_SECURE" \
 EGRESS_TOKEN_FILE="$EGRESS_TOKEN_FILE" \
 GOST_LOG_LEVEL="${GOST_LOG_LEVEL:-warn}" \
-"$toolchain/python" 3<<<"$upstream_proxy" <<'PY'
+"$toolchain/python" 3< <(
+  PROXY_USER=''
+  PROXY_PASS=''
+  . "$RUNNER_PROXY_CREDENTIALS"
+  printf '%s\0%s' "$PROXY_USER" "$PROXY_PASS"
+) <<'PY'
 import json
 import os
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
 
-with os.fdopen(3) as stream:
-    url = urlsplit(stream.read().strip())
-if url.scheme not in {"socks5", "socks5h"} or not url.hostname or not url.port:
-    raise SystemExit("proxy set did not produce a usable SOCKS5 endpoint")
-
-connector = {"type": "socks5"}
-if url.username is not None or url.password is not None:
-    connector["auth"] = {
-        "username": unquote(url.username or ""),
-        "password": unquote(url.password or ""),
-    }
+with os.fdopen(3, "rb") as stream:
+    user, separator, password = stream.read().decode().partition("\0")
+if not separator or not user or not password:
+    raise SystemExit("the runner's SOCKS credentials are incomplete")
+connector = {"type": "socks5", "auth": {"username": user, "password": password}}
 
 token = Path(os.environ["EGRESS_TOKEN_FILE"]).read_text().strip()
 if not token:
@@ -187,7 +239,7 @@ tls_secure = os.environ["GIT_EGRESS_TLS_SECURE"].lower() in {"1", "true", "yes",
 def socks_node(name):
     return {
         "name": name,
-        "addr": f"{url.hostname}:{url.port}",
+        "addr": f'{os.environ["LOCAL_HTTP_PROXY_HOST"]}:{os.environ["UPSTREAM_PROXY_PORT"]}',
         "connector": connector,
         "dialer": {"type": "tcp"},
     }
@@ -251,47 +303,13 @@ path = Path(os.environ["GOST_CONFIG"])
 path.write_text(json.dumps(config))
 path.chmod(0o600)
 PY
-unset upstream_proxy
 
 "$GOST_BIN" -C "$gost_config" >"$log_dir/gost.log" 2>&1 &
 bridge_pid=$!
 
-"$toolchain/python" - "$bridge_pid" "$LOCAL_HTTP_PROXY_PORT" "$LOCAL_GIT_PROXY_PORT" <<'PY'
-import os
-from pathlib import Path
-import sys
-import time
-
-pid = int(sys.argv[1])
-ports = {int(value) for value in sys.argv[2:]}
-proc = Path("/proc") / str(pid)
-deadline = time.monotonic() + 30
-while time.monotonic() < deadline:
-    try:
-        sockets = set()
-        for fd in (proc / "fd").iterdir():
-            try:
-                target = os.readlink(fd)
-            except FileNotFoundError:
-                continue
-            if target.startswith("socket:["):
-                sockets.add(target[8:-1])
-        with (proc / "net/tcp").open() as table:
-            next(table)
-            listening = {
-                int(row[1].split(":")[1], 16)
-                for row in map(str.split, table)
-                if row[3] == "0A" and row[9] in sockets
-            }
-    except (FileNotFoundError, ProcessLookupError):
-        raise SystemExit("the runner's GOST process exited before binding its proxies")
-    if ports <= listening:
-        break
-    time.sleep(.05)
-else:
-    raise SystemExit("the runner's GOST process did not bind both loopback proxies")
-PY
-printf 'Runner loopback proxies ready (HTTP %s, Git %s)\n' "$LOCAL_HTTP_PROXY_PORT" "$LOCAL_GIT_PROXY_PORT"
+await_listeners GOST "$bridge_pid" "$LOCAL_HTTP_PROXY_PORT" "$LOCAL_GIT_PROXY_PORT"
+printf 'Runner loopback proxies ready (HTTP %s, Git %s, SOCKS %s)\n' \
+  "$LOCAL_HTTP_PROXY_PORT" "$LOCAL_GIT_PROXY_PORT" "$upstream_port"
 rm -f "$gost_config"
 
 runner_proxy="http://${LOCAL_HTTP_PROXY_HOST}:${LOCAL_HTTP_PROXY_PORT}"

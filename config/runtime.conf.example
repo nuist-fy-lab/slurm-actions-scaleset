@@ -6,8 +6,6 @@ SHARED_GO_MODULE_CACHE="$HOME/.cache/slurm-actions-scaleset/go-mod"
 
 GOST_BIN="$HOME/.local/bin/gost"
 LOCAL_HTTP_PROXY_HOST='127.0.0.1'
-LOCAL_HTTP_PROXY_PORT='18425'
-LOCAL_GIT_PROXY_PORT='18426'
 GOST_LOG_LEVEL='warn'
 
 GIT_TARGET_URL_PREFIX='https://github.com'

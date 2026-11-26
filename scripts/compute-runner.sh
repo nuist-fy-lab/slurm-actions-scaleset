@@ -36,8 +36,6 @@ test -r "$runtime_config"
 : "${SHARED_GO_MODULE_CACHE:?SHARED_GO_MODULE_CACHE is required}"
 : "${GOST_BIN:?GOST_BIN is required}"
 : "${LOCAL_HTTP_PROXY_HOST:?LOCAL_HTTP_PROXY_HOST is required}"
-: "${LOCAL_HTTP_PROXY_PORT:?LOCAL_HTTP_PROXY_PORT is required}"
-: "${LOCAL_GIT_PROXY_PORT:?LOCAL_GIT_PROXY_PORT is required}"
 : "${GIT_TARGET_URL_PREFIX:?GIT_TARGET_URL_PREFIX is required}"
 : "${GIT_EGRESS_HOST:?GIT_EGRESS_HOST is required}"
 : "${GIT_EGRESS_PORT:?GIT_EGRESS_PORT is required}"
@@ -116,6 +114,20 @@ chmod 600 "$job_git_config"
 export GIT_CONFIG_GLOBAL="$job_git_config"
 export MAMBA_ROOT_PREFIX="$run_dir/mamba-root"
 export CONDA_PKGS_DIRS="$run_dir/conda-pkgs"
+
+# Runners in different Slurm allocations may share a compute node. Let the
+# kernel choose two distinct addresses for this job's loopback listeners.
+ports=$("$toolchain/python" - "$LOCAL_HTTP_PROXY_HOST" <<'PY'
+import socket
+import sys
+
+with socket.socket() as http, socket.socket() as git:
+    http.bind((sys.argv[1], 0))
+    git.bind((sys.argv[1], 0))
+    print(http.getsockname()[1], git.getsockname()[1])
+PY
+)
+read -r LOCAL_HTTP_PROXY_PORT LOCAL_GIT_PROXY_PORT <<<"$ports"
 
 # Git talks only to a loopback proxy. The protected git.rs credential lives in
 # GOST's temporary per-job config and never enters Git argv/env/config.
@@ -244,20 +256,42 @@ unset upstream_proxy
 "$GOST_BIN" -C "$gost_config" >"$log_dir/gost.log" 2>&1 &
 bridge_pid=$!
 
-"$toolchain/python" - "$LOCAL_HTTP_PROXY_HOST" "$LOCAL_HTTP_PROXY_PORT" "$LOCAL_GIT_PROXY_PORT" <<'PY'
-import socket, sys, time
-host = sys.argv[1]
-ports = [int(value) for value in sys.argv[2:]]
-for port in ports:
-    for _ in range(100):
-        try:
-            with socket.create_connection((host, port), timeout=.2):
-                break
-        except OSError:
-            time.sleep(.05)
-    else:
-        raise SystemExit(f"local HTTP proxy did not become ready: {port}")
+"$toolchain/python" - "$bridge_pid" "$LOCAL_HTTP_PROXY_PORT" "$LOCAL_GIT_PROXY_PORT" <<'PY'
+import os
+from pathlib import Path
+import sys
+import time
+
+pid = int(sys.argv[1])
+ports = {int(value) for value in sys.argv[2:]}
+proc = Path("/proc") / str(pid)
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    try:
+        sockets = set()
+        for fd in (proc / "fd").iterdir():
+            try:
+                target = os.readlink(fd)
+            except FileNotFoundError:
+                continue
+            if target.startswith("socket:["):
+                sockets.add(target[8:-1])
+        with (proc / "net/tcp").open() as table:
+            next(table)
+            listening = {
+                int(row[1].split(":")[1], 16)
+                for row in map(str.split, table)
+                if row[3] == "0A" and row[9] in sockets
+            }
+    except (FileNotFoundError, ProcessLookupError):
+        raise SystemExit("the runner's GOST process exited before binding its proxies")
+    if ports <= listening:
+        break
+    time.sleep(.05)
+else:
+    raise SystemExit("the runner's GOST process did not bind both loopback proxies")
 PY
+printf 'Runner loopback proxies ready (HTTP %s, Git %s)\n' "$LOCAL_HTTP_PROXY_PORT" "$LOCAL_GIT_PROXY_PORT"
 rm -f "$gost_config"
 
 runner_proxy="http://${LOCAL_HTTP_PROXY_HOST}:${LOCAL_HTTP_PROXY_PORT}"

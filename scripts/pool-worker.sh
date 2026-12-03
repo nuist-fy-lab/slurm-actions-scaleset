@@ -22,6 +22,14 @@ done
 [[ -n "$pool_dir" && -n "$state_dir" && -x "$runner_script" && -r "$runner_archive" ]]
 [[ "$idle_seconds" =~ ^[0-9]+$ ]] && (( idle_seconds > 0 ))
 
+if [[ -f "$pool_dir/idle-hours" ]]; then
+  if hours=$(<"$pool_dir/idle-hours") && [[ "$hours" =~ ^[1-9][0-9]{0,2}$ ]] && (( hours <= 168 )); then
+    idle_seconds=$((hours * 3600))
+  else
+    echo "$(date -Is) invalid slot idle-hours; using ${idle_seconds}s default" >&2
+  fi
+fi
+
 request_dir="$pool_dir/requests"
 mkdir -p "$request_dir"
 chmod 700 "$pool_dir" "$request_dir"
@@ -50,7 +58,7 @@ for abandoned in "$request_dir"/*.running; do
   rm -f -- "$abandoned"
 done
 
-echo "$(date -Is) reusable runner pool online slurm_job=$SLURM_JOB_ID"
+echo "$(date -Is) reusable runner pool online slurm_job=$SLURM_JOB_ID idle_seconds=$idle_seconds"
 # Reserve time for the longest (30-minute) CI run and cleanup before starting.
 # Query only when work arrives, not on each idle poll.
 enough_time_left() {

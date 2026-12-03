@@ -70,3 +70,43 @@ wait "$worker_pid"
 worker_pid=''
 grep -q 'idle lease expired' "$tmp/pool.log"
 echo 'two CI jobs shared an allocation and idle expiry released it'
+
+mkdir -p "$tmp/slot-2"
+printf '48\n' >"$tmp/slot-2/idle-hours"
+cat >"$tmp/bin/date" <<'SCRIPT'
+#!/bin/sh
+case "$1" in
+  +%s) cat "$TEST_CLOCK" ;;
+  *) exec /bin/date "$@" ;;
+esac
+SCRIPT
+chmod 700 "$tmp/bin/date"
+export TEST_CLOCK="$tmp/clock"
+printf '1000\n' >"$TEST_CLOCK"
+bash "$root/scripts/pool-worker.sh" \
+  --pool-dir "$tmp/slot-2" --runner-script "$tmp/bin/runner" \
+  --idle-seconds 259200 \
+  --runner-archive "$tmp/runner.tar.gz" --state-dir "$tmp/state" \
+  >"$tmp/slot-2.log" 2>&1 &
+worker_pid=$!
+
+for _ in $(seq 1 40); do
+  if grep -q 'idle_seconds=172800' "$tmp/slot-2.log"; then break; fi
+  sleep .1
+done
+grep -q 'idle_seconds=172800' "$tmp/slot-2.log"
+kill -0 "$worker_pid"
+printf '173800\n' >"$TEST_CLOCK.next"
+mv -- "$TEST_CLOCK.next" "$TEST_CLOCK"
+for _ in $(seq 1 40); do
+  if ! kill -0 "$worker_pid" 2>/dev/null; then break; fi
+  sleep .1
+done
+if kill -0 "$worker_pid" 2>/dev/null; then
+  echo 'slot-specific idle lease did not expire' >&2
+  exit 1
+fi
+wait "$worker_pid"
+worker_pid=''
+grep -q 'idle lease expired after 172800s' "$tmp/slot-2.log"
+echo 'slot-specific idle lease overrides the pool default'

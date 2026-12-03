@@ -46,6 +46,8 @@ For frequent short CI jobs, enable `POOL_MODE='true'` with `scripts/pool-worker.
 
 ## Configuration & Network Isolation
 
+An optional `idle-hours` file in each slot directory overrides the pool default for new allocations. Use a whole number from 1 to 168. Slot 1 uses `$STATE_DIR/pool`. Later slots use `$STATE_DIR/pool-slot-<number>`.
+
 Runtime settings are separated from operational scripts (see templates in [`config/`](config/)):
 
 | File | Responsibility |

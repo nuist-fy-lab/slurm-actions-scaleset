@@ -125,6 +125,57 @@ func TestPoolEnforcesAuthorizedCapacity(t *testing.T) {
 	}
 }
 
+func TestPoolSlotResourcesOnSubmission(t *testing.T) {
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	t.Setenv("SBATCH_CALLS", calls)
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	batch := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SBATCH_CALLS\"\nprintf '123\\n'\n"
+	if err := os.WriteFile(filepath.Join(dir, "sbatch"), []byte(batch), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pool := &poolSlurm{
+		cfg: config{StateDir: filepath.Join(dir, "state"), ScaleSetName: "test",
+			Partition: "p1shr", CPUs: 4, Memory: "16G", PoolTimeLimit: "UNLIMITED"},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	for _, slot := range []int{1, 2} {
+		if err := os.MkdirAll(pool.dir(slot), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pool.dir(slot), "resources.json"),
+			[]byte(`{"cpus":2,"memory_gib":8}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for slot := range 3 {
+		if _, err := pool.startSlot(context.Background(), slot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(pool.dir(2), "resources.json"),
+		[]byte(`{"cpus":5,"memory_gib":8}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.startSlot(context.Background(), 2); err == nil {
+		t.Fatal("invalid slot override reached Slurm")
+	}
+	raw, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	want := []string{"--cpus-per-task=4 --mem=16G", "--cpus-per-task=2 --mem=8G", "--cpus-per-task=2 --mem=8G"}
+	if len(lines) != len(want) {
+		t.Fatalf("unexpected sbatch calls: %q", lines)
+	}
+	for slot, size := range want {
+		if !strings.Contains(lines[slot], size) || !strings.Contains(lines[slot], "--job-name="+pool.jobName(slot)+" ") {
+			t.Errorf("slot %d submitted %q; want %s", slot+1, lines[slot], size)
+		}
+	}
+}
+
 func TestPoolDispatchesAcrossIndependentAllocations(t *testing.T) {
 	tmp := t.TempDir()
 	bin := filepath.Join(tmp, "bin")

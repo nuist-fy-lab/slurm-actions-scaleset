@@ -48,6 +48,8 @@ For frequent short CI jobs, enable `POOL_MODE='true'` with `scripts/pool-worker.
 
 An optional `idle-hours` file in each slot directory overrides the pool default for new allocations. Use a whole number from 1 to 168. Slot 1 uses `$STATE_DIR/pool`. Later slots use `$STATE_DIR/pool-slot-<number>`.
 
+An optional `resources.json` in the same slot directory sets the CPU count and memory for its next Slurm allocation. For example, `{"cpus":2,"memory_gib":8}` requests two CPUs and 8 GiB. Both values must be positive integers within the controller's configured capacity. Allocations already submitted keep their original resources.
+
 Runtime settings are separated from operational scripts (see templates in [`config/`](config/)):
 
 | File | Responsibility |

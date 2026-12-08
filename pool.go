@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -89,7 +90,34 @@ func (p *poolSlurm) Ensure(ctx context.Context) error {
 	return nil
 }
 
+func (p *poolSlurm) slotResources(slot int) (int, string, error) {
+	data, err := os.ReadFile(filepath.Join(p.dir(slot), "resources.json"))
+	if os.IsNotExist(err) {
+		return p.cfg.CPUs, p.cfg.Memory, nil
+	}
+	if err != nil {
+		return 0, "", fmt.Errorf("read pool slot %d resources: %w", slot+1, err)
+	}
+	var resources struct {
+		CPUs      int `json:"cpus"`
+		MemoryGiB int `json:"memory_gib"`
+	}
+	if err := json.Unmarshal(data, &resources); err != nil {
+		return 0, "", fmt.Errorf("decode pool slot %d resources: %w", slot+1, err)
+	}
+	maxMemory, err := strconv.Atoi(strings.TrimSuffix(p.cfg.Memory, "G"))
+	if err != nil || resources.CPUs < 1 || resources.CPUs > p.cfg.CPUs ||
+		resources.MemoryGiB < 1 || resources.MemoryGiB > maxMemory {
+		return 0, "", fmt.Errorf("pool slot %d resources must be positive and within %d CPUs and %s memory", slot+1, p.cfg.CPUs, p.cfg.Memory)
+	}
+	return resources.CPUs, strconv.Itoa(resources.MemoryGiB) + "G", nil
+}
+
 func (p *poolSlurm) startSlot(ctx context.Context, slot int) (int, error) {
+	cpus, memory, err := p.slotResources(slot)
+	if err != nil {
+		return 0, err
+	}
 	if err := os.MkdirAll(filepath.Join(p.dir(slot), "requests"), 0o700); err != nil {
 		return 0, err
 	}
@@ -100,8 +128,8 @@ func (p *poolSlurm) startSlot(ctx context.Context, slot int) (int, error) {
 	args := []string{
 		"--parsable", "--job-name=" + p.jobName(slot),
 		"--partition=" + p.cfg.Partition, "--nodes=1", "--ntasks=1",
-		fmt.Sprintf("--cpus-per-task=%d", p.cfg.CPUs),
-		"--mem=" + p.cfg.Memory, "--time=" + p.cfg.PoolTimeLimit,
+		fmt.Sprintf("--cpus-per-task=%d", cpus),
+		"--mem=" + memory, "--time=" + p.cfg.PoolTimeLimit,
 		"--output=" + filepath.Join(logDir, "%j.out"),
 		"--error=" + filepath.Join(logDir, "%j.err"),
 		"--export=NONE", p.cfg.PoolScript,
@@ -121,7 +149,7 @@ func (p *poolSlurm) startSlot(ctx context.Context, slot int) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("parse pool allocation ID: %w", err)
 	}
-	p.logger.Info("pool allocation submitted", "slurmJobID", id, "partition", p.cfg.Partition, "cpus", p.cfg.CPUs, "memory", p.cfg.Memory)
+	p.logger.Info("pool allocation submitted", "slurmJobID", id, "partition", p.cfg.Partition, "cpus", cpus, "memory", memory)
 	return id, nil
 }
 
